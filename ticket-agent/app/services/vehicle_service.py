@@ -92,6 +92,9 @@ def application_payload(row: CarApplication) -> dict[str, Any]:
         "end_time": _iso(row.end_time),
         "cargo": row.cargo,
         "tonnage": f"{Decimal(row.tonnage or 0):.1f}",
+        "load_weight": _money(row.load_weight) if row.load_weight is not None else None,
+        "unload_weight": _money(row.unload_weight) if row.unload_weight is not None else None,
+        "weight_diff": _money(row.weight_diff),
         "project": row.project,
         "reason": row.reason,
         "vehicle_id": row.vehicle_id,
@@ -317,10 +320,71 @@ def approve_application(
         if vehicle.status != "available":
             label = VEHICLE_STATUS_LABELS.get(vehicle.status, vehicle.status)
             raise AppError(3000, f"车辆 {vehicle.plate_no} 当前{label}，不可派车", 409)
+        if vehicle.load_ton and row.tonnage and row.tonnage > vehicle.load_ton:
+            raise AppError(
+                3000,
+                f"货物 {Decimal(row.tonnage):g} 吨超过 {vehicle.plate_no} 核定载重 "
+                f"{Decimal(vehicle.load_ton):g} 吨，不能派车",
+                409,
+            )
         row.vehicle_id = vehicle.id
         row.plate_no = vehicle.plate_no
         row.driver_name = vehicle.driver_name
         vehicle.status = "in_use"
+    db.commit()
+    db.refresh(row)
+    return application_payload(row)
+
+
+def _decimal(value: Any, field: str) -> Decimal:
+    try:
+        return Decimal(str(value or 0))
+    except (InvalidOperation, ValueError) as exc:
+        raise AppError(1001, f"{field}必须是数字", 422) from exc
+
+
+def complete_application(
+    db: Session,
+    principal: Principal,
+    application_no: str,
+    *,
+    load_weight: Any,
+    unload_weight: Any,
+    mileage_km: Any = 0,
+    fuel_cost: Any = 0,
+    toll_fee: Any = 0,
+    parking_fee: Any = 0,
+    other_fee: Any = 0,
+) -> dict[str, Any]:
+    """回填装车磅、卸车磅与费用，结算磅差并释放车辆。"""
+    require_permission(principal, "car_application", "approve")
+    row = get_application(db, principal, application_no)
+    if row.status != "approved":
+        label = APPLICATION_STATUS_LABELS.get(row.status, row.status)
+        raise AppError(
+            3001, f"申请 {row.application_no} 当前是{label}，只有已批准的申请能回填", 409
+        )
+    load = _decimal(load_weight, "装车磅重")
+    unload = _decimal(unload_weight, "卸车磅重")
+    if load <= 0 or unload <= 0:
+        raise AppError(1001, "装车磅重和卸车磅重都必须大于 0", 422)
+    row.load_weight = load
+    row.unload_weight = unload
+    row.weight_diff = load - unload
+    row.mileage_km = _decimal(mileage_km, "里程")
+    row.fuel_cost = _decimal(fuel_cost, "油费")
+    row.toll_fee = _decimal(toll_fee, "过路费")
+    row.parking_fee = _decimal(parking_fee, "停车费")
+    row.other_fee = _decimal(other_fee, "其他费用")
+    row.total_cost = row.fuel_cost + row.toll_fee + row.parking_fee + row.other_fee
+    row.status = "completed"
+    row.completed_at = _now()
+    if row.vehicle_id:
+        vehicle = db.get(Vehicle, row.vehicle_id)
+        if vehicle is not None:
+            vehicle.mileage_km = Decimal(vehicle.mileage_km or 0) + row.mileage_km
+            if vehicle.status == "in_use":
+                vehicle.status = "available"
     db.commit()
     db.refresh(row)
     return application_payload(row)
@@ -349,6 +413,7 @@ def usage_stats(
         func.count(CarApplication.id),
         func.coalesce(func.sum(CarApplication.mileage_km), 0),
         func.coalesce(func.sum(CarApplication.tonnage), 0),
+        func.coalesce(func.sum(CarApplication.weight_diff), 0),
         func.coalesce(func.sum(CarApplication.fuel_cost), 0),
         func.coalesce(func.sum(CarApplication.toll_fee), 0),
         func.coalesce(func.sum(CarApplication.parking_fee), 0),
@@ -357,13 +422,14 @@ def usage_stats(
     ).where(CarApplication.deleted_at.is_(None))
     summary_stmt = _application_scope(principal, summary_stmt)
     summary_stmt = _trip_filter(summary_stmt, start_date, end_date)
-    trips, mileage, tonnage, fuel, toll, parking, other, total = db.execute(
+    trips, mileage, tonnage, weight_diff, fuel, toll, parking, other, total = db.execute(
         summary_stmt
     ).one()
     summary = {
         "trips": int(trips or 0),
         "mileage_km": f"{Decimal(mileage or 0):.1f}",
         "tonnage": f"{Decimal(tonnage or 0):.1f}",
+        "weight_diff": f"{Decimal(weight_diff or 0):.2f}",
         "fuel_cost": _money(fuel),
         "toll_fee": _money(toll),
         "parking_fee": _money(parking),
@@ -386,6 +452,7 @@ def usage_stats(
             key.label("name"),
             func.count(CarApplication.id).label("trips"),
             func.coalesce(func.sum(CarApplication.mileage_km), 0).label("mileage"),
+            func.coalesce(func.sum(CarApplication.weight_diff), 0).label("weight_diff"),
             func.coalesce(func.sum(CarApplication.total_cost), 0).label("cost"),
         )
         .where(CarApplication.deleted_at.is_(None))
@@ -403,6 +470,7 @@ def usage_stats(
             "name": str(row.name),
             "trips": int(row.trips),
             "mileage_km": f"{Decimal(row.mileage or 0):.1f}",
+            "weight_diff": f"{Decimal(row.weight_diff or 0):.2f}",
             "total_cost": _money(row.cost),
         }
         for row in rows

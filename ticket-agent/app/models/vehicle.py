@@ -60,6 +60,11 @@ class CarApplication(Base):
     tonnage: Mapped[Decimal] = mapped_column(
         sa.Numeric(6, 1), default=0, server_default="0"
     )
+    load_weight: Mapped[Decimal | None] = mapped_column(sa.Numeric(8, 2))
+    unload_weight: Mapped[Decimal | None] = mapped_column(sa.Numeric(8, 2))
+    weight_diff: Mapped[Decimal] = mapped_column(
+        sa.Numeric(8, 2), default=0, server_default="0"
+    )
     project: Mapped[str | None] = mapped_column(sa.String(128))
     reason: Mapped[str | None] = mapped_column(sa.String(255))
     vehicle_id: Mapped[int | None] = mapped_column(sa.BigInteger, sa.ForeignKey("vehicles.id"))
@@ -86,6 +91,7 @@ class CarApplication(Base):
     approver_name: Mapped[str | None] = mapped_column(sa.String(64))
     approve_comment: Mapped[str | None] = mapped_column(sa.String(255))
     approved_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     remark: Mapped[str | None] = mapped_column(sa.String(255))
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), server_default=sa.func.now()

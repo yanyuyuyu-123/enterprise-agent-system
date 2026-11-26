@@ -100,3 +100,21 @@ def tool_approve_car_application(
         vehicle_value=args.get("plate_no"),
     )
     return _ok(data, f"派车申请 {data['application_no']} 审批完成")
+
+
+def tool_complete_car_application(
+    db: Session, principal: Principal, args: dict[str, Any]
+) -> dict[str, Any]:
+    data = vehicle_service.complete_application(
+        db,
+        principal,
+        str(args.get("application_no") or ""),
+        load_weight=args.get("load_weight"),
+        unload_weight=args.get("unload_weight"),
+        mileage_km=args.get("mileage_km"),
+        fuel_cost=args.get("fuel_cost"),
+        toll_fee=args.get("toll_fee"),
+        parking_fee=args.get("parking_fee"),
+        other_fee=args.get("other_fee"),
+    )
+    return _ok(data, f"派车申请 {data['application_no']} 已完成，磅差 {data['weight_diff']} 吨")

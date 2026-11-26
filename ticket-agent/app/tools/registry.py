@@ -44,6 +44,7 @@ from app.tools.specs import OUTPUT_SCHEMA, ToolSpec
 from app.tools.vehicle_tools import (
     tool_approve_car_application,
     tool_car_application_list,
+    tool_complete_car_application,
     tool_create_car_application,
     tool_vehicle_list,
     tool_vehicle_report_data,
@@ -765,6 +766,27 @@ TOOLS: dict[str, ToolSpec] = {
         required_permission=("car_application", "approve"),
         is_write=True,
         handler=tool_approve_car_application,
+    ),
+    "vehicle.complete_application": ToolSpec(
+        name="vehicle.complete_application",
+        description="回填派车单的装车磅、卸车磅和费用，完成结算（写操作，需二次确认）",
+        input_schema=_input(
+            {
+                "application_no": {"type": "string"},
+                "load_weight": {"type": "number"},
+                "unload_weight": {"type": "number"},
+                "mileage_km": {"type": "number"},
+                "fuel_cost": {"type": "number"},
+                "toll_fee": {"type": "number"},
+                "parking_fee": {"type": "number"},
+                "other_fee": {"type": "number"},
+            },
+            ["application_no", "load_weight", "unload_weight"],
+        ),
+        output_schema=OUTPUT_SCHEMA,
+        required_permission=("car_application", "approve"),
+        is_write=True,
+        handler=tool_complete_car_application,
     ),
 }
 

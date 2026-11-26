@@ -30,6 +30,8 @@ __pycache__/
 .vite/
 
 # 本地与个人文件
+/*.docx
+/四个项目讲解.md
 /docs/
 /数据/
 /backup/

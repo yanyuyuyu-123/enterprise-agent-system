@@ -66,6 +66,7 @@ LIST_WORDS = (
     "审批记录",
 )
 APPROVE_WORDS = ("审批", "批准", "驳回", "不同意")
+COMPLETE_WORDS = ("完成", "回填", "结算", "磅差", "装车磅", "卸车磅", "卸完了", "跑完了")
 VEHICLE_WORDS = (
     "车辆",
     "查车",
@@ -462,6 +463,66 @@ def _handle_approve(
     )
 
 
+def _parse_number(text: str, *labels: str) -> float | None:
+    for label in labels:
+        match = re.search(label + r"\s*[:：]?\s*(\d+(?:\.\d+)?)", text)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def _handle_complete(
+    db: Session, principal: Principal, text: str, session_id: str | None
+) -> dict[str, Any]:
+    match = CAR_NO_RE.search(text.upper())
+    if not match:
+        return _reply(
+            "请提供派车申请单号，例如：完成派车申请 CA202611160001，"
+            "装车 35.2 吨，卸车 34.6 吨，油费 820 元。"
+        )
+    application_no = match.group(0)
+    load = _parse_number(text, "装车", "装")
+    unload = _parse_number(text, "卸车", "卸")
+    if load is None or unload is None:
+        return _reply(
+            f"请提供装车磅和卸车磅，例如：完成派车申请 {application_no}，"
+            "装车 35.2 吨，卸车 34.6 吨。"
+        )
+    try:
+        require_permission(principal, "car_application", "approve")
+        row = vehicle_service.get_application(db, principal, application_no)
+    except AppError as exc:
+        return _reply(exc.message)
+    if row.status != "approved":
+        label = vehicle_service.APPLICATION_STATUS_LABELS.get(row.status, row.status)
+        return _reply(f"申请 {application_no} 当前是{label}，只有已批准的申请能回填。")
+
+    params = {
+        "application_no": application_no,
+        "load_weight": load,
+        "unload_weight": unload,
+        "mileage_km": _parse_number(text, "里程", "跑了") or 0,
+        "fuel_cost": _parse_number(text, "油费", "加油") or 0,
+        "toll_fee": _parse_number(text, "过路费", "高速费") or 0,
+        "parking_fee": _parse_number(text, "停车费", "停车") or 0,
+        "other_fee": _parse_number(text, "其他费用", "杂费") or 0,
+    }
+    summary = (
+        f"完成派车申请 {application_no}（{row.plate_no or '未派车'}，"
+        f"{row.start_address} → {row.end_address}）："
+        f"装车 {load:g} 吨，卸车 {unload:g} 吨，磅差 {load - unload:g} 吨"
+    )
+    return _confirm(
+        db,
+        principal,
+        session_id,
+        action="vehicle.complete_application",
+        params=params,
+        summary=summary,
+        prompt=f"将{summary}，确认提交吗？",
+    )
+
+
 def _handle_vehicles(principal: Principal, text: str) -> dict[str, Any]:
     status = None
     if any(word in text for word in ("可派", "空闲", "可用")):
@@ -529,6 +590,7 @@ def _handle_stats(
     lines = [
         f"{_period_label(start, end)}共发运 {summary['trips']} 车次，"
         f"载货 {summary['tonnage']} 吨，总里程 {summary['mileage_km']} km，"
+        f"累计磅差 {summary['weight_diff']} 吨，"
         f"总费用 {summary['total_cost']} 元"
         f"（油费 {summary['fuel_cost']}、通行费 {summary['toll_fee']}、"
         f"停车费 {summary['parking_fee']}、其他 {summary['other_fee']}）。",
@@ -547,7 +609,7 @@ def _report_context(data: dict[str, Any], start: date | None, end: date | None) 
     lines = [
         f"统计区间：{_period_label(start, end)}",
         f"总览：发运 {summary['trips']} 车次，载货 {summary['tonnage']} 吨，"
-        f"总里程 {summary['mileage_km']} km，"
+        f"总里程 {summary['mileage_km']} km，累计磅差 {summary['weight_diff']} 吨，"
         f"总费用 {summary['total_cost']} 元（油费 {summary['fuel_cost']}，"
         f"通行费 {summary['toll_fee']}，停车费 {summary['parking_fee']}，"
         f"其他 {summary['other_fee']}）",
@@ -579,7 +641,8 @@ def _fallback_report(
     lines = [
         f"{_period_label(start, end)}半挂车队运输报告",
         f"共发运 {summary['trips']} 车次，载货 {summary['tonnage']} 吨，"
-        f"总里程 {summary['mileage_km']} km，总费用 {summary['total_cost']} 元。",
+        f"总里程 {summary['mileage_km']} km，累计磅差 {summary['weight_diff']} 吨，"
+        f"总费用 {summary['total_cost']} 元。",
     ]
     by_car = data["by_car"]
     if by_car:
@@ -673,7 +736,8 @@ HELP_TEXT = (
     "· 要数据：本月发运多少车次、载了多少吨、跑了多少公里、花了多少钱？\n"
     "· 写报告：写一份上个月车队运输报告\n"
     "· 提申请：明天上午9点从打通煤矿到珞璜电厂，拉32吨精煤，申请派车\n"
-    "· 审批：批准派车申请 CA202611160001，派车 渝B12345"
+    "· 审批：批准派车申请 CA202611160001，派车 渝B12345\n"
+    "· 完成：完成派车申请 CA202611160001，装车 35.2 吨，卸车 34.6 吨"
 )
 
 
@@ -718,6 +782,10 @@ def run(
             word in text for word in APPROVE_WORDS
         ):
             return _handle_approve(db, principal, text, session_id)
+        if CAR_NO_RE.search(text.upper()) and any(
+            word in text for word in COMPLETE_WORDS
+        ):
+            return _handle_complete(db, principal, text, session_id)
         if any(word in text for word in CREATE_WORDS) and not any(
             word in text
             for word in ("查", "看", "记录", "列表", "审批", "驳回", "我的", "待审批", "有哪些")
