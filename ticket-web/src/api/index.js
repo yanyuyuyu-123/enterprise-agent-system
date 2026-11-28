@@ -101,6 +101,10 @@ export const agentApi = {
   sessions: (limit = 20) => request.get('/agent/sessions', { params: { limit } }),
   sessionMessages: (sessionId) =>
     request.get(`/agent/sessions/${encodeURIComponent(sessionId)}/messages`),
+  feedback: (payload) => request.post('/agent/feedback', payload),
+  metrics: (days = 7) => request.get('/agent/metrics', { params: { days } }),
+  routeKeywords: () => request.get('/agent/route-keywords'),
+  updateRouteKeywords: (payload) => request.put('/agent/route-keywords', payload),
 }
 
 export const statsApi = {

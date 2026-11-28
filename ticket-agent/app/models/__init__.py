@@ -20,7 +20,9 @@ from app.models.business import (
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocument, KnowledgeTranscript
 from app.models.misc import (
     AccountChangeRequest,
+    AgentFeedback,
     AgentLog,
+    AgentRouteKeyword,
     Notification,
     OperationLog,
     OrderNoSequence,
@@ -52,7 +54,9 @@ from app.models.work_order import (
 
 __all__ = [
     "AccountChangeRequest",
+    "AgentFeedback",
     "AgentLog",
+    "AgentRouteKeyword",
     "Alert",
     "Base",
     "CarApplication",

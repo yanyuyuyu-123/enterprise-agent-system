@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.logging import logger
-from app.models.misc import AgentMessage
+from app.models.misc import AgentFeedback, AgentLog, AgentMessage
 from app.services.permission_service import Principal
 
 TITLE_LIMIT = 30
@@ -51,6 +51,42 @@ def record_exchange(
     except Exception:  # noqa: BLE001
         db.rollback()
         logger.exception("agent message write failed", extra={"session_id": sid})
+
+
+def record_feedback(
+    db: Session,
+    principal: Principal,
+    *,
+    session_id: str,
+    rating: int,
+    question: str | None = None,
+    answer: str | None = None,
+    reason: str | None = None,
+    comment: str | None = None,
+) -> dict[str, Any]:
+    """记录用户对某条回答的评价，附带当次命中的领域与工具，便于回溯。"""
+    sid = session_id[:64]
+    latest = db.execute(
+        select(AgentLog.agent_name, AgentLog.tool_name)
+        .where(AgentLog.session_id == sid, AgentLog.user_id == principal.user_id)
+        .order_by(AgentLog.id.desc())
+        .limit(1)
+    ).first()
+    row = AgentFeedback(
+        session_id=sid,
+        user_id=principal.user_id,
+        question=(question or "").strip()[:20000] or None,
+        answer=(answer or "").strip()[:20000] or None,
+        agent_name=latest[0] if latest else None,
+        tool_name=latest[1] if latest else None,
+        rating=rating,
+        reason=(reason or "").strip()[:32] or None,
+        comment=(comment or "").strip()[:500] or None,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"id": row.id}
 
 
 def list_sessions(db: Session, principal: Principal, limit: int = 20) -> list[dict[str, Any]]:

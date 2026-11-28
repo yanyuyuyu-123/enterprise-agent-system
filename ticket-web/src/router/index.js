@@ -41,6 +41,16 @@ const routes = [
         meta: { title: 'Agent Chat' },
       },
       {
+        path: 'agent/metrics',
+        component: () => import('@/views/agent/metrics.vue'),
+        meta: { title: 'Agent 运行看板', permissions: ['report:read'] },
+      },
+      {
+        path: 'agent/keywords',
+        component: () => import('@/views/agent/keywords.vue'),
+        meta: { title: 'Agent 路由词表', permissions: ['config:config'] },
+      },
+      {
         path: 'voice',
         component: () => import('@/views/voice/index.vue'),
         meta: { title: '语音助手' },

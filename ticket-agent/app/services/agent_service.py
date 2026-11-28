@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -13,7 +14,7 @@ from app.agents.graph import CONFIRM_WORDS, STATUS_LABELS, GraphDeps, get_graph
 from app.core.errors import AppError
 from app.core.logging import logger
 from app.models.misc import AgentLog
-from app.services import agent_history_service, confirm_service
+from app.services import agent_history_service, agent_metrics_service, confirm_service
 from app.services.agent_context import (
     AgentContext,
     reset_agent_context,
@@ -94,6 +95,18 @@ def _doc_status_label(status: Any) -> str:
     return DOC_STATUS_LABELS.get(str(status), STATUS_LABELS.get(str(status), str(status)))
 
 
+DOMAIN_PROGRESS = {
+    "knowledge": "正在检索企业知识库…",
+    "operations": "正在汇总经营数据…",
+    "finance": "正在汇总财务数据…",
+    "business": "正在查询业务单据…",
+    "vehicle": "正在查询车辆与运输数据…",
+    "calculator": "正在计算…",
+}
+
+Progress = Callable[[str], None]
+
+
 def chat(
     db: Session,
     principal: Principal,
@@ -102,7 +115,9 @@ def chat(
     session_id: str | None = None,
     confirm_token: str | None = None,
     cancel: bool = False,
+    on_progress: Progress | None = None,
 ) -> dict[str, Any]:
+    progress: Progress = on_progress or (lambda _text: None)
     sid = (session_id or "").strip() or uuid.uuid4().hex
     history = agent_history_service.recent_messages(db, principal, sid)
 
@@ -112,7 +127,7 @@ def chat(
         confirm_service.cancel(confirm_token, user_id=principal.user_id)
         data = _payload(sid, None, "已取消，未执行任何操作。")
     elif confirm_token:
-        data = _execute_confirmation(db, principal, sid, confirm_token)
+        data = _execute_confirmation(db, principal, sid, confirm_token, progress)
     else:
         text = (message or "").strip()
         if not text:
@@ -121,15 +136,15 @@ def chat(
         if text in CONFIRM_WORDS:
             token = _pending_token(principal, sid)
             if token:
-                data = _execute_confirmation(db, principal, sid, token)
+                data = _execute_confirmation(db, principal, sid, token, progress)
             else:
-                data = _run_graph(db, principal, sid, text, history)
+                data = _run_graph(db, principal, sid, text, history, progress)
         else:
-            domain_answer = _run_other_domain(db, principal, sid, text, history)
+            domain_answer = _run_other_domain(db, principal, sid, text, history, progress)
             data = (
                 domain_answer
                 if domain_answer is not None
-                else _run_graph(db, principal, sid, text, history)
+                else _run_graph(db, principal, sid, text, history, progress)
             )
 
     _record_exchange(
@@ -196,19 +211,21 @@ def _run_other_domain(
     sid: str,
     text: str,
     history: list[dict[str, str]],
+    progress: Progress,
 ) -> dict[str, Any] | None:
     """Supervisor 路由：非工单问题直接交给知识库 / 运营 / 财务 Agent。"""
-    if not supervisor.has_domain_keyword(text) and _is_capability(text):
+    keywords = supervisor.keywords_from_db(db)
+    if not supervisor.has_domain_keyword(text, keywords) and _is_capability(text):
         return _direct_answer(sid, INTRO_TEXT)
 
     if _active_work_order_draft(principal, sid):
         return None
 
-    if supervisor.has_domain_keyword(text):
-        domain = supervisor.route_domain(text)
+    if supervisor.has_domain_keyword(text, keywords):
+        domain = supervisor.route_domain(text, keywords)
         if domain == "work_order":
             return None
-        return _answer_domain(db, principal, sid, domain, text, history)
+        return _answer_domain(db, principal, sid, domain, text, history, progress)
 
     # 没有领域关键词：可能是追问，也可能是系统范围之外的问题
     scope = _screen_scope(text, history)
@@ -220,15 +237,19 @@ def _run_other_domain(
         domain = scope["domain"]
         if domain == "work_order":
             return None
-        return _answer_domain(db, principal, sid, domain, scope["question"] or text, history)
+        return _answer_domain(
+            db, principal, sid, domain, scope["question"] or text, history, progress
+        )
 
     # 模型不可用时退回按上一轮领域推断
     if not history:
+        # 既没有关键词、也没有历史可推断，说明这条问题词表没覆盖，记下来供扩词
+        agent_metrics_service.record_route_miss(db, principal, sid, text)
         return None
-    domain, question = _resolve_followup(text, history)
+    domain, question = _resolve_followup(text, history, keywords)
     if domain == "work_order":
         return None
-    return _answer_domain(db, principal, sid, domain, question, history)
+    return _answer_domain(db, principal, sid, domain, question, history, progress)
 
 
 def _is_capability(text: str) -> bool:
@@ -276,7 +297,9 @@ def _answer_domain(
     domain: str,
     question: str,
     history: list[dict[str, str]],
+    progress: Progress,
 ) -> dict[str, Any]:
+    progress(DOMAIN_PROGRESS.get(domain, "正在处理…"))
     try:
         result = supervisor.run(db, principal, question, domain=domain, session_id=sid)
     except AppError as exc:
@@ -309,25 +332,31 @@ def _answer_domain(
     }
 
 
-def _resolve_followup(text: str, history: list[dict[str, str]]) -> tuple[str, str]:
+def _resolve_followup(
+    text: str,
+    history: list[dict[str, str]],
+    keywords: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[str, str]:
     """把缺少关键词的追问改写成完整问题，并判断它属于哪个领域。"""
     rewritten = text
     try:
         rewritten = llm.rewrite(text, history)
     except llm.LLMError:
         rewritten = text
-    if supervisor.has_domain_keyword(rewritten):
-        return supervisor.route_domain(rewritten), rewritten
-    return _previous_domain(history), rewritten
+    if supervisor.has_domain_keyword(rewritten, keywords):
+        return supervisor.route_domain(rewritten, keywords), rewritten
+    return _previous_domain(history, keywords), rewritten
 
 
-def _previous_domain(history: list[dict[str, str]]) -> str:
+def _previous_domain(
+    history: list[dict[str, str]], keywords: dict[str, tuple[str, ...]] | None = None
+) -> str:
     for item in reversed(history):
         if item.get("role") != "user":
             continue
         content = item.get("content") or ""
-        if supervisor.has_domain_keyword(content):
-            return supervisor.route_domain(content)
+        if supervisor.has_domain_keyword(content, keywords):
+            return supervisor.route_domain(content, keywords)
     return "work_order"
 
 
@@ -406,7 +435,9 @@ def _run_graph(
     sid: str,
     text: str,
     history: list[dict[str, str]],
+    progress: Progress,
 ) -> dict[str, Any]:
+    progress("正在处理工单…")
     timeout_s = float(get_config_int(db, "agent.tool.timeout_seconds", 5))
     deps = GraphDeps(db=db, principal=principal, session_id=sid, tool_timeout_s=timeout_s)
     token = set_agent_context(AgentContext(session_id=sid))
@@ -435,8 +466,9 @@ def _run_graph(
 
 
 def _execute_confirmation(
-    db: Session, principal: Principal, sid: str, token: str
+    db: Session, principal: Principal, sid: str, token: str, progress: Progress
 ) -> dict[str, Any]:
+    progress("正在执行确认操作…")
     data = confirm_service.consume(token, user_id=principal.user_id)
     action = str(data.get("action") or "")
     args = dict(data.get("params") or {})

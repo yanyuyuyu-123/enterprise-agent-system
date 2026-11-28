@@ -678,3 +678,59 @@ def test_t41_create_movement_draft_defaults_manual_source(client, tokens) -> Non
     assert result["data"]["source_type"] == "manual", result["data"]
     assert result["data"]["status"] == "draft", result["data"]
 
+
+def test_agent_feedback_records_negative_rating(client, tokens, db) -> None:
+    """回答反馈落库，保留问题、回答与用户填写的说明。"""
+    from uuid import uuid4
+
+    from app.models.misc import AgentFeedback
+
+    session_id = f"fb-{uuid4().hex[:8]}"
+    data = ok(
+        client.post(
+            "/api/v1/agent/feedback",
+            json={
+                "session_id": session_id,
+                "rating": -1,
+                "question": "本月运费多少",
+                "answer": "本月运费 0 元",
+                "comment": "数据不对",
+            },
+            headers=auth(tokens("V2A01")),
+        )
+    )
+    assert data["id"]
+    row = db.scalar(select(AgentFeedback).where(AgentFeedback.session_id == session_id))
+    assert row is not None
+    assert row.rating == -1
+    assert row.comment == "数据不对"
+
+
+def test_agent_metrics_and_route_keywords(client, tokens) -> None:
+    """运行看板能汇总日志；路由词表可在线读写并即时生效。"""
+    metrics = ok(client.get("/api/v1/agent/metrics?days=7", headers=auth(tokens("M0001"))))
+    for key in ("total", "success_rate", "avg_latency_ms", "by_agent", "by_tool", "route_misses"):
+        assert key in metrics
+
+    listing = ok(client.get("/api/v1/agent/route-keywords", headers=auth(tokens("V2F01"))))
+    domains = {item["domain"]: item["keywords"] for item in listing["domains"]}
+    assert domains["vehicle"]
+    original = list(domains["vehicle"])
+    try:
+        saved = ok(
+            client.put(
+                "/api/v1/agent/route-keywords",
+                json={"domain": "vehicle", "keywords": [*original, "评测新增词"]},
+                headers=auth(tokens("V2F01")),
+            )
+        )
+        assert "评测新增词" in saved["keywords"]
+    finally:
+        ok(
+            client.put(
+                "/api/v1/agent/route-keywords",
+                json={"domain": "vehicle", "keywords": original},
+                headers=auth(tokens("V2F01")),
+            )
+        )
+

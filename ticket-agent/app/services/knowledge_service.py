@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import sqlalchemy as sa
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
@@ -25,6 +27,41 @@ from app.services.permission_service import Principal, require_permission
 from app.services.setting_service import get_float, get_int
 
 COMPANY_SCOPE_POSITIONS = ("hr_specialist", "hr_head", "general_manager")
+
+# 精确检索词：型号、单号、编号等字母数字串，以及引号里点名的内容
+TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/\-]{1,}")
+QUOTED_RE = re.compile(r"[“\"'《]([^”\"'》]{2,32})[”\"'》]")
+
+
+def _precise_tokens(text: str) -> list[str]:
+    tokens = [item.strip() for item in QUOTED_RE.findall(text)]
+    tokens.extend(TOKEN_RE.findall(text))
+    unique = [token for token in dict.fromkeys(tokens) if len(token) >= 2]
+    return unique[:8]
+
+
+def _like_pattern(token: str) -> str:
+    escaped = token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _item(
+    chunk: KnowledgeChunk, document: KnowledgeDocument, score: float, matched: str
+) -> dict[str, Any]:
+    return {
+        "document_id": document.id,
+        "title": document.title,
+        "file_name": document.file_name,
+        "chunk_id": chunk.id,
+        "content": chunk.content,
+        "score": score,
+        "matched": matched,
+        "locator": _locator(chunk),
+        "page_no": chunk.page_no,
+        "sheet_name": chunk.sheet_name,
+        "row_no": chunk.row_no,
+        "paragraph_no": chunk.paragraph_no,
+    }
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -299,23 +336,41 @@ def search(
         .order_by(distance)
         .limit(limit)
     )
-    rows = db.execute(stmt).all()
-    items = [
-        {
-            "document_id": document.id,
-            "title": document.title,
-            "file_name": document.file_name,
-            "chunk_id": chunk.id,
-            "content": chunk.content,
-            "score": round(1 - float(score_distance), 4),
-            "locator": _locator(chunk),
-            "page_no": chunk.page_no,
-            "sheet_name": chunk.sheet_name,
-            "row_no": chunk.row_no,
-            "paragraph_no": chunk.paragraph_no,
-        }
-        for chunk, document, score_distance in rows
-    ]
+
+    # 向量一路：负责语义相近；关键词一路：负责型号、单号等精确词
+    merged: dict[int, dict[str, Any]] = {}
+    for chunk, document, score_distance in db.execute(stmt).all():
+        merged[chunk.id] = _item(chunk, document, round(1 - float(score_distance), 4), "vector")
+
+    tokens = _precise_tokens(text)
+    if tokens:
+        patterns = [_like_pattern(token) for token in tokens]
+        hit_expr = sum(
+            sa.case((KnowledgeChunk.content.ilike(pattern, escape="\\"), 1), else_=0)
+            for pattern in patterns
+        )
+        keyword_stmt = (
+            select(KnowledgeChunk, KnowledgeDocument, hit_expr.label("hits"))
+            .join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeChunk.document_id)
+            .where(
+                KnowledgeDocument.status == "ready",
+                KnowledgeDocument.deleted_at.is_(None),
+                _visible(principal),
+                sa.or_(
+                    *[KnowledgeChunk.content.ilike(pattern, escape="\\") for pattern in patterns]
+                ),
+            )
+            .order_by(hit_expr.desc(), KnowledgeChunk.id.desc())
+            .limit(limit)
+        )
+        for chunk, document, hits in db.execute(keyword_stmt).all():
+            score = round(min(0.95, 0.7 + 0.05 * int(hits)), 4)
+            current = merged.get(chunk.id)
+            if current and current["score"] >= score:
+                continue
+            merged[chunk.id] = _item(chunk, document, score, "keyword")
+
+    items = sorted(merged.values(), key=lambda item: item["score"], reverse=True)[:limit]
     return {
         "query": text,
         "found": bool(items),

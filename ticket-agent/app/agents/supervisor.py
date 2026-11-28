@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+import time
 from datetime import date
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agents import (
@@ -16,6 +18,7 @@ from app.agents import (
     ops_agent,
     vehicle_agent,
 )
+from app.models.misc import AgentRouteKeyword
 from app.services.permission_service import Principal
 
 WO_NO_RE = re.compile(r"WO\d{8,}")
@@ -151,11 +154,55 @@ DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 
-def has_domain_keyword(question: str) -> bool:
-    return any(question.count(word) for words in DOMAIN_KEYWORDS.values() for word in words)
+def has_domain_keyword(
+    question: str, keywords: dict[str, tuple[str, ...]] | None = None
+) -> bool:
+    sets = keywords or DOMAIN_KEYWORDS
+    return any(question.count(word) for words in sets.values() for word in words)
 
 
-def route_domain(question: str) -> str:
+_KEYWORD_CACHE: tuple[float, dict[str, tuple[str, ...]]] | None = None
+_KEYWORD_TTL = 60.0
+
+
+def keywords_from_db(db: Session) -> dict[str, tuple[str, ...]]:
+    """从数据库读取路由词表；表为空或读取失败时回退到代码内置词表。"""
+    global _KEYWORD_CACHE
+    now = time.monotonic()
+    if _KEYWORD_CACHE is not None and now - _KEYWORD_CACHE[0] < _KEYWORD_TTL:
+        return _KEYWORD_CACHE[1]
+    try:
+        rows = db.execute(
+            select(AgentRouteKeyword.domain, AgentRouteKeyword.keyword)
+            .where(AgentRouteKeyword.enabled.is_(True))
+            .order_by(AgentRouteKeyword.id)
+        ).all()
+    except Exception:  # noqa: BLE001 - 词表读取失败不应阻断对话
+        return DOMAIN_KEYWORDS
+    if not rows:
+        return DOMAIN_KEYWORDS
+    grouped: dict[str, list[str]] = {domain: [] for domain in DOMAIN_KEYWORDS}
+    for domain, keyword in rows:
+        grouped.setdefault(domain, []).append(keyword)
+    # 某个域在表里没有词时回退到代码内置词表，避免只维护一个域导致其他域失配
+    result = {
+        domain: tuple(grouped[domain]) if grouped.get(domain) else DOMAIN_KEYWORDS.get(domain, ())
+        for domain in DOMAIN_KEYWORDS
+    }
+    result = {domain: words for domain, words in result.items() if words}
+    _KEYWORD_CACHE = (now, result)
+    return result
+
+
+def invalidate_keyword_cache() -> None:
+    global _KEYWORD_CACHE
+    _KEYWORD_CACHE = None
+
+
+def route_domain(
+    question: str, keywords: dict[str, tuple[str, ...]] | None = None
+) -> str:
+    sets = keywords or DOMAIN_KEYWORDS
     if WO_NO_RE.search(question):
         return "work_order"
     # 明确的建单动作优先归业务域，避免"创建出库单"被运营分析域接走
@@ -171,13 +218,15 @@ def route_domain(question: str) -> str:
         return "vehicle"
     scores = {
         domain: sum(question.count(word) for word in words)
-        for domain, words in DOMAIN_KEYWORDS.items()
+        for domain, words in sets.items()
     }
+    if not scores:
+        return "work_order"
     best = max(scores, key=lambda domain: scores[domain])
     if scores[best] == 0:
         return "work_order"
     # 平票时留在工单域：工单系统里"采购单""报销单"等说法优先按工单处理
-    if scores["work_order"] and scores["work_order"] == scores[best]:
+    if scores.get("work_order") and scores["work_order"] == scores[best]:
         return "work_order"
     return best
 

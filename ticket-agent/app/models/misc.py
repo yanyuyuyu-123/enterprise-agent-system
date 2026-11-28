@@ -113,6 +113,43 @@ class AgentMessage(Base):
     )
 
 
+class AgentFeedback(Base):
+    __tablename__ = "agent_feedback"
+
+    id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(always=True), primary_key=True)
+    session_id: Mapped[str] = mapped_column(sa.String(64))
+    user_id: Mapped[int] = mapped_column(sa.BigInteger, sa.ForeignKey("users.id"))
+    question: Mapped[str | None] = mapped_column(sa.Text)
+    answer: Mapped[str | None] = mapped_column(sa.Text)
+    agent_name: Mapped[str | None] = mapped_column(sa.String(64))
+    tool_name: Mapped[str | None] = mapped_column(sa.String(64))
+    rating: Mapped[int] = mapped_column(sa.SmallInteger)
+    reason: Mapped[str | None] = mapped_column(sa.String(32))
+    comment: Mapped[str | None] = mapped_column(sa.String(500))
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), server_default=sa.func.now()
+    )
+
+
+class AgentRouteKeyword(Base):
+    """Supervisor 领域路由词表，可在线维护，避免加词要改代码发版。"""
+
+    __tablename__ = "agent_route_keywords"
+
+    id: Mapped[int] = mapped_column(sa.BigInteger, sa.Identity(always=True), primary_key=True)
+    domain: Mapped[str] = mapped_column(sa.String(32))
+    keyword: Mapped[str] = mapped_column(sa.String(64))
+    enabled: Mapped[bool] = mapped_column(
+        sa.Boolean, default=True, server_default=sa.text("true")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), server_default=sa.func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), server_default=sa.func.now(), onupdate=sa.func.now()
+    )
+
+
 class OrderNoSequence(Base):
     __tablename__ = "order_no_sequences"
 

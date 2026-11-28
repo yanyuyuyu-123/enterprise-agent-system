@@ -5,8 +5,11 @@ from fastapi import FastAPI, Request, Response
 
 from app.api.v1 import api_router
 from app.core.config import settings
+from app.core.db import SessionLocal
 from app.core.errors import register_exception_handlers
+from app.core.logging import logger
 from app.rag import embedder
+from app.services import agent_route_service
 from app.services.log_service import set_request_id
 
 
@@ -27,6 +30,15 @@ def create_app() -> FastAPI:
     def _warmup() -> None:
         # 本地 embedding 首次加载较慢，放到后台线程预热，不阻塞启动
         threading.Thread(target=embedder.warmup, daemon=True).start()
+        # 路由词表首次上线时从代码内置词表灌入，后续由维护页面在线改
+        try:
+            db = SessionLocal()
+            try:
+                agent_route_service.seed_defaults(db)
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001 - 未迁移或数据库不可用时不阻断启动
+            logger.exception("route keyword seed failed")
 
     @app.get("/health", tags=["ops"])
     def health() -> dict:

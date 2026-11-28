@@ -58,7 +58,12 @@
           :class="message.role"
         >
           <div class="bubble">
-            <div class="bubble-content">{{ message.content || (streamingIndex === index ? '思考中…' : '') }}</div>
+            <div
+              class="bubble-content"
+              :class="{ 'bubble-progress': !message.content && message.progress }"
+            >
+              {{ message.content || message.progress || (streamingIndex === index ? '思考中…' : '') }}
+            </div>
 
             <div v-if="message.sources?.length" class="sources">
               <template v-if="metricSources(message.sources).length">
@@ -111,6 +116,24 @@
               <el-link type="primary" @click="router.push(resultLink(message).path)">
                 {{ resultLink(message).label }}
               </el-link>
+            </div>
+
+            <div
+              v-if="
+                message.role === 'assistant' &&
+                message.content &&
+                sessionId &&
+                index !== streamingIndex
+              "
+              class="feedback"
+            >
+              <span v-if="message.feedback" class="feedback-done">
+                {{ message.feedback > 0 ? '已标记有用' : '已记录问题' }}
+              </span>
+              <template v-else>
+                <el-button link size="small" @click="submitFeedback(index, 1)">有用</el-button>
+                <el-button link size="small" @click="submitFeedback(index, -1)">没用</el-button>
+              </template>
             </div>
           </div>
         </div>
@@ -214,7 +237,7 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 
 import { TOKEN_KEY } from '@/api/request'
@@ -400,16 +423,21 @@ function formatTime(value) {
 function handleEvent(event, message) {
   if (event.type === 'start') {
     if (event.session_id) sessionId.value = event.session_id
+  } else if (event.type === 'progress') {
+    message.progress = event.content || ''
+    scrollToBottom()
   } else if (event.type === 'token') {
     message.content += event.content || ''
     scrollToBottom()
   } else if (event.type === 'result') {
     if (event.session_id) sessionId.value = event.session_id
     if (event.answer) message.content = event.answer
+    message.progress = ''
     message.confirmation = event.confirmation || null
     message.sources = event.sources || []
     message.tool_result = event.tool_result || null
   } else if (event.type === 'error') {
+    message.progress = ''
     message.content = event.message || '处理失败'
     ElMessage.error(event.message || '处理失败')
   }
@@ -467,6 +495,47 @@ async function streamChat(payload, message) {
       }
       boundary = buffer.indexOf('\n\n')
     }
+  }
+}
+
+function previousQuestion(index) {
+  for (let i = index - 1; i >= 0; i -= 1) {
+    if (messages.value[i].role === 'user') return messages.value[i].content
+  }
+  return ''
+}
+
+async function submitFeedback(index, rating) {
+  const message = messages.value[index]
+  if (!sessionId.value || message.feedback) return
+  let comment = ''
+  if (rating < 0) {
+    try {
+      const { value } = await ElMessageBox.prompt('哪里不准确？可简单补充，便于后续修正', '反馈', {
+        confirmButtonText: '提交',
+        cancelButtonText: '不填了',
+        inputPlaceholder: '例如：数据不对 / 答非所问 / 内容不全（可留空）',
+        inputType: 'textarea',
+      })
+      comment = (value || '').trim()
+    } catch {
+      // 选择“不填了”时仍然提交反馈，只是不带说明
+      comment = ''
+    }
+  }
+  try {
+    await agentApi.feedback({
+      session_id: sessionId.value,
+      rating,
+      question: previousQuestion(index),
+      answer: message.content,
+      comment: comment || null,
+    })
+    message.feedback = rating
+    ElMessage.success(rating > 0 ? '感谢反馈' : '已记录，会尽快排查')
+    persistChat()
+  } catch {
+    // 错误提示由请求拦截器统一处理
   }
 }
 
@@ -855,6 +924,11 @@ onBeforeUnmount(() => {
   font-size: 13px;
 }
 
+.bubble-progress {
+  color: #8a919f;
+  font-style: italic;
+}
+
 .sources {
   margin-top: 10px;
   border-top: 1px dashed #e5e8ef;
@@ -895,6 +969,22 @@ onBeforeUnmount(() => {
 
 .result-link {
   margin-top: 8px;
+}
+
+.feedback {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.feedback :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.feedback-done {
+  font-size: 12px;
+  color: #98a2b3;
 }
 
 .confirm-actions {

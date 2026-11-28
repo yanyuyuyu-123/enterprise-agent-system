@@ -59,6 +59,7 @@
               <span>数据与报告</span>
             </template>
             <el-menu-item v-if="can('report:read')" index="/stats">工单统计</el-menu-item>
+            <el-menu-item v-if="can('report:read')" index="/agent/metrics">Agent 运行看板</el-menu-item>
             <el-menu-item v-if="can('report:read') || store.me?.report_viewer" index="/reports">报告中心</el-menu-item>
             <el-menu-item v-if="can('alert:read')" index="/alerts">异常预警</el-menu-item>
           </el-sub-menu>
@@ -73,6 +74,7 @@
             <el-menu-item v-if="can('account:read')" index="/accounts">账号申请</el-menu-item>
             <el-menu-item v-if="can('org:read')" index="/org">部门与岗位</el-menu-item>
             <el-menu-item v-if="can('config:config')" index="/configs">系统配置</el-menu-item>
+            <el-menu-item v-if="can('config:config')" index="/agent/keywords">Agent 路由词表</el-menu-item>
           </el-sub-menu>
         </el-menu>
       </el-scrollbar>
